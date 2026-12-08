@@ -30,6 +30,7 @@ import { CryptoPanelComponent } from './crypto-panel.component';
 import { CryptoStatusComponent } from '../sbom-explorer/crypto-status.component';
 import { groupDocumentsByVersion } from '../sbom-explorer/document-groups';
 import { cvssTooltip, formatSeverityBadge } from '../../shared/cvss';
+import { notEvaluatedSummary, notEvaluatedTitle, notEvaluatedTotal } from '../../shared/not-evaluated';
 
 type Tab = 'overview' | 'versions' | 'vulns' | 'packages' | 'subprojects' | 'crypto';
 
@@ -151,6 +152,12 @@ export function splitPurl(purl: string): { pkg_name: string; pkg_version: string
           {{ distinctVulnIds | number }} distinct IDs
         </button>
         <div class="stat critical" *ngIf="(detail.kev_count ?? 0) > 0" title="Distinct findings listed in the CISA KEV catalogue">{{ detail.kev_count | number }} KEV</div>
+        <!-- #634: components no advisory source evaluates are not clean. -->
+        <button type="button" class="stat not-evaluated" *ngIf="notEvaluatedCount"
+                (click)="showNotEvaluated()"
+                [title]="'Not checked against any advisory source, so no vulnerability count applies:\n' + notEvaluatedSummary + '\nClick to list them.'">
+          {{ notEvaluatedCount | number }} not checked
+        </button>
         <div class="stat critical" *ngIf="detail.critical_vulns">{{ detail.critical_vulns | number }} critical</div>
         <div class="stat high" *ngIf="detail.high_vulns">{{ detail.high_vulns | number }} high</div>
         <div class="stat medium" *ngIf="detail.medium_vulns">{{ detail.medium_vulns | number }} medium</div>
@@ -382,8 +389,12 @@ export function splitPurl(purl: string): { pkg_name: string; pkg_version: string
                  placeholder="Filter components by name or PURL…" class="search-input" />
           <span class="search-loading" *ngIf="packagesLoading">⏳</span>
         </div>
+        <label class="filter-toggle" *ngIf="notEvaluatedCount || notEvaluatedOnly">
+          <input type="checkbox" [(ngModel)]="notEvaluatedOnly" (ngModelChange)="onNotEvaluatedToggle()" />
+          Only components not checked ({{ notEvaluatedCount | number }})
+        </label>
         <div *ngIf="!packagesLoading && packages.length === 0" class="empty">
-          No components<span *ngIf="packageSearch"> matching "{{ packageSearch }}"</span>.
+          No <span *ngIf="notEvaluatedOnly">unchecked </span>components<span *ngIf="packageSearch"> matching "{{ packageSearch }}"</span>.
         </div>
         <cdk-virtual-scroll-viewport *ngIf="packages.length > 0" itemSize="48" class="viewport">
           <div *cdkVirtualFor="let pkg of packages; trackBy: trackByPackage" class="pkg-row">
@@ -398,6 +409,8 @@ export function splitPurl(purl: string): { pkg_name: string; pkg_version: string
             <span class="stat-inline vulns" [class.has-vulns]="pkg.vuln_count > 0" [title]="'Distinct vulnerability ids on this component'">
               {{ pkg.vuln_count | number }} vulns
             </span>
+            <span class="not-checked" [class.hidden]="!pkg.not_evaluated"
+                  [title]="pkg.not_evaluated ? notEvaluatedTitle(pkg.not_evaluated) : ''">not checked</span>
             <span class="purl">{{ pkg.purl }}</span>
           </div>
         </cdk-virtual-scroll-viewport>
@@ -574,6 +587,18 @@ export function splitPurl(purl: string): { pkg_name: string; pkg_version: string
     .vuln-hint { margin: 0 0 8px; font-size: 0.75rem; color: var(--text-secondary); }
     .stat.distinct-ids { color: var(--text-secondary); cursor: pointer; font-family: inherit; }
     .stat.distinct-ids:hover { border-color: var(--accent); color: var(--accent); }
+    .stat.not-evaluated {
+      cursor: pointer; font-family: inherit; color: var(--status-warning);
+      background: var(--status-warning-bg); border-color: var(--status-warning);
+    }
+    .stat.not-evaluated:hover { border-color: var(--accent); color: var(--accent); }
+    /* Same width on every row, so the PURL column stays aligned. */
+    .not-checked {
+      font-size: 0.68rem; padding: 1px 6px; border-radius: 2px; white-space: nowrap; cursor: help;
+      color: var(--status-warning); background: var(--status-warning-bg); border: 1px solid var(--status-warning);
+    }
+    .not-checked.hidden { visibility: hidden; }
+    .filter-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 8px; cursor: pointer; }
 
     /* Reach: in how many of the project's versions. Full reach is emphasised —
        a finding in every version is a project problem, not a version problem. */
@@ -712,6 +737,10 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
   packagesTotal = 0;
   packagesLoading = false;
   packageSearch = '';
+  /** Packages tab filter: only components no advisory source evaluates (#634). */
+  notEvaluatedOnly = false;
+  notEvaluatedCount = 0;
+  notEvaluatedSummary = '';
   subprojects: ProjectListItem[] = [];
 
   activeTab: Tab = 'overview';
@@ -790,6 +819,8 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
       // Packages total is known from the header without loading the list;
       // the list itself loads on first tab open.
       this.packagesTotal = res.detail.package_count;
+      this.notEvaluatedCount = notEvaluatedTotal(res.detail.not_evaluated);
+      this.notEvaluatedSummary = notEvaluatedSummary(res.detail.not_evaluated);
       this.buildOverview(res.detail, res.vulns);
       this.cdr.markForCheck();
     });
@@ -884,6 +915,23 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
     }
   }
 
+  /** Header stat: open the Packages tab listing only unchecked components. */
+  showNotEvaluated(): void {
+    this.activeTab = 'packages';
+    if (!this.notEvaluatedOnly || !this.packagesLoaded) {
+      this.notEvaluatedOnly = true;
+      this.onNotEvaluatedToggle();
+    }
+  }
+
+  onNotEvaluatedToggle(): void {
+    this.packagePage = 1;
+    this.packages = [];
+    this.loadPackages();
+  }
+
+  notEvaluatedTitle = notEvaluatedTitle;
+
   onPackageSearch(term: string): void {
     this.packageSearch$.next(term.trim());
   }
@@ -911,7 +959,8 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
     this.packagesLoading = true;
     this.packagesLoaded = true;
     this.cdr.markForCheck();
-    this.api.getProjectPackages(this.detail.project_name, this.packagePage, this.pageSize, this.packageSearch)
+    this.api.getProjectPackages(this.detail.project_name, this.packagePage, this.pageSize, this.packageSearch,
+      this.notEvaluatedOnly ? 'not_evaluated' : '')
       .pipe(takeUntil(this.destroy$))
       .subscribe({
         next: (resp) => {
@@ -939,6 +988,9 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
     this.packages = [];
     this.packagesTotal = 0;
     this.packageSearch = '';
+    this.notEvaluatedOnly = false;
+    this.notEvaluatedCount = 0;
+    this.notEvaluatedSummary = '';
     this.subprojects = [];
     this.activeTab = 'overview';
     this.severitySegments = [];

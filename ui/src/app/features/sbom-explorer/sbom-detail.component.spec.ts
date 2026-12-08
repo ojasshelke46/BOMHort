@@ -40,6 +40,33 @@ describe('SbomDetailComponent', () => {
     expect(compiled.querySelector('.loading')?.textContent).toContain('Loading');
   });
 
+  // #634: a zero vulnerability count does not cover packages nothing checked.
+  const loadWith = (notEvaluated: Record<string, number> | undefined) => {
+    const fixture = TestBed.createComponent(SbomDetailComponent);
+    const http = TestBed.inject(HttpTestingController);
+    fixture.detectChanges();
+    http.expectOne('/api/v1/sboms/test-sbom-123/detail').flush({
+      sbom_id: 'test-sbom-123', source_file: 'pg.cdx.json', spdx_version: 'CycloneDX-1.6', document_name: 'postgres',
+      package_count: 3, vuln_count: 0, ingested_at: '2026-12-08T10:00:00Z',
+      critical_vulns: 0, high_vulns: 0, medium_vulns: 0, low_vulns: 0, not_evaluated: notEvaluated,
+    });
+    for (const r of http.match(() => true)) r.flush([]);
+    fixture.detectChanges();
+    return fixture.nativeElement as HTMLElement;
+  };
+
+  it('should count the packages no advisory source evaluates', () => {
+    const stat = loadWith({ generic_purl: 1, no_ecosystem: 1 }).querySelector('.stat.not-evaluated') as HTMLElement;
+    expect(stat.textContent?.trim()).toBe('2 not checked');
+    expect(stat.getAttribute('title')).toContain('1: generic PURL, no ecosystem');
+    expect(stat.getAttribute('title')).toContain('1: no advisory source for this PURL type');
+  });
+
+  it('should not show the not-checked count when every package is evaluated', () => {
+    expect(loadWith({}).querySelector('.stat.not-evaluated')).toBeNull();
+    TestBed.inject(HttpTestingController).verify();
+  });
+
   it('should default to vulns tab', () => {
     const fixture = TestBed.createComponent(SbomDetailComponent);
     const component = fixture.componentInstance;
