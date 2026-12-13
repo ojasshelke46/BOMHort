@@ -172,6 +172,89 @@ describe('ProjectDetailComponent', () => {
     httpMock.expectNone((r) => r.url.includes('/packages'));
   });
 
+  it('groups separate documents by product version across pages without counting documents as versions', async () => {
+    const { harness, component } = await open('argo');
+    const doc = (id: string, version: string, inspected = false) => ({
+      sbom_id: id, source_file: `${id}.json`, document_name: 'argo', document_version: version,
+      spdx_version: inspected ? 'CycloneDX-1.6' : 'SPDX-2.3', crypto_inspected: inspected,
+      crypto_asset_count: inspected ? 0 : undefined, package_count: 1, vuln_count: 0, ingested_at: '',
+    });
+    httpMock.expectOne('/api/v1/projects/argo').flush(detail({ project_name: 'argo', sbom_count: 4 }));
+    httpMock.expectOne(r => r.url === '/api/v1/projects/argo/sboms').flush({
+      data: [doc('sbom', 'v1'), doc('other', 'v2'), doc('unknown', '')], total: 4, page: 1, page_size: 100,
+    });
+    httpMock.expectOne('/api/v1/projects/argo/vulnerabilities').flush([]);
+    harness.detectChanges();
+
+    expect(harness.routeNativeElement!.querySelector('.header .badge')?.textContent).toContain('4 documents');
+    expect(harness.routeNativeElement!.textContent).toContain('Documents (4)');
+    component.loadMoreSboms();
+    const req = httpMock.expectOne(r => r.url === '/api/v1/projects/argo/sboms');
+    expect(req.request.params.get('page')).toBe('2');
+    req.flush({ data: [doc('cbom', 'v1', true)], total: 4, page: 2, page_size: 100 });
+    const rows = component.documentRows;
+    expect(rows.map(row => row.kind === 'version' ? row.version : row.document.sbom_id))
+      .toEqual(['v1', 'sbom', 'cbom', 'v2', 'other', '', 'unknown']);
+    expect(rows.filter(row => row.kind === 'document').length).toBe(4);
+    component.activeTab = 'versions';
+    harness.detectChanges();
+    expect(harness.routeNativeElement!.textContent).toContain('Matching versions do not prove the same artifact');
+  });
+
+  it('should flag components no advisory source evaluates and list them on click (#634)', async () => {
+    const { harness, component } = await open('kubernetes-mcp-server');
+    flushInitial('kubernetes-mcp-server', detail({ not_evaluated: { generic_purl: 2, no_purl: 1 } }));
+    harness.detectChanges();
+
+    const stat = harness.routeNativeElement!.querySelector('.stat.not-evaluated') as HTMLButtonElement;
+    expect(stat.textContent?.trim()).toBe('3 not checked');
+    expect(stat.getAttribute('title')).toContain('2: generic PURL, no ecosystem');
+    expect(stat.getAttribute('title')).toContain('1: no PURL to look up');
+
+    // The stat opens the Packages tab with the filter on.
+    stat.click();
+    const req = httpMock.expectOne((r) => r.url.includes('/packages'));
+    expect(req.request.params.get('evaluation')).toBe('not_evaluated');
+    req.flush({
+      data: [{ name: 'postgresql', version: '16.16', purl: 'pkg:generic/postgresql@16.16', sbom_count: 1, vuln_count: 0, not_evaluated: 'generic_purl' }],
+      total: 1, page: 1, page_size: 100,
+    });
+    harness.detectChanges();
+    expect(component.activeTab).toBe('packages');
+    // Virtual-scroll rows do not render in jsdom; the row badge reads these.
+    expect(component.packages[0].not_evaluated).toBe('generic_purl');
+    expect(component.notEvaluatedTitle('generic_purl')).toContain('generic PURL, no ecosystem');
+    const toggle = harness.routeNativeElement!.querySelector('.filter-toggle input') as HTMLInputElement;
+    await harness.fixture.whenStable();
+    expect(toggle.checked).toBe(true);
+
+    // Turning the filter off lists every component again.
+    toggle.click();
+    harness.detectChanges();
+    const all = httpMock.expectOne((r) => r.url.includes('/packages'));
+    expect(all.request.params.has('evaluation')).toBe(false);
+    all.flush({
+      data: [{ name: 'busybox', version: '1.37.0-r30', purl: 'pkg:apk/alpine/busybox@1.37.0-r30', sbom_count: 1, vuln_count: 0 }],
+      total: 1, page: 1, page_size: 100,
+    });
+    expect(component.notEvaluatedOnly).toBe(false);
+    expect(component.packages[0].not_evaluated).toBeUndefined();
+  });
+
+  it('should not show the not-checked count or filter when every component is evaluated', async () => {
+    const { harness, component } = await open('kubernetes-mcp-server');
+    flushInitial('kubernetes-mcp-server', detail({ not_evaluated: {} }));
+    harness.detectChanges();
+    expect(harness.routeNativeElement!.querySelector('.stat.not-evaluated')).toBeNull();
+
+    component.selectPackages();
+    const req = httpMock.expectOne((r) => r.url.includes('/packages'));
+    expect(req.request.params.has('evaluation')).toBe(false);
+    req.flush({ data: [], total: 0, page: 1, page_size: 100 });
+    harness.detectChanges();
+    expect(harness.routeNativeElement!.querySelector('.filter-toggle')).toBeNull();
+  });
+
   it('should render not-found when the detail call fails', async () => {
     const { harness, component } = await open('nope');
     httpMock.expectOne((r) => r.url === '/api/v1/projects/nope')
@@ -307,8 +390,20 @@ describe('ProjectDetailComponent', () => {
     expect(component.copyState).toBe('failed');
     expect(component.copiedBadges).toBe(false);
   });
-});
 
+  it('shows overdue SLA KPI card linked to project overdue findings', async () => {
+    const { harness } = await open('kubernetes-mcp-server');
+    flushInitial('kubernetes-mcp-server', detail({ overdue_count: 3, due_within_7d_count: 1 }));
+    harness.detectChanges();
+
+    const link = harness.routeNativeElement!.querySelector('a.kpi-card.warn') as HTMLAnchorElement;
+    expect(link).toBeTruthy();
+    expect(link.getAttribute('href')).toContain('/vulnerabilities');
+    expect(link.getAttribute('href')).toContain('status=overdue');
+    expect(link.getAttribute('href')).toContain('project=kubernetes-mcp-server');
+    expect(link.textContent).toContain('3');
+  });
+});
 
 
 

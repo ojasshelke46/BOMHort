@@ -8,10 +8,14 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	json "github.com/goccy/go-json"
+
+	"github.com/seebom-labs/bomhort/backend/internal/purl"
 )
 
 const (
@@ -114,11 +118,14 @@ func NewClient() *Client {
 // BatchQuery represents a single query in a batch request.
 type BatchQuery struct {
 	Package PackageQuery `json:"package"`
+	Version string       `json:"version,omitempty"`
 }
 
-// PackageQuery identifies a package by PURL.
+// PackageQuery identifies a package by PURL or by ecosystem and name.
 type PackageQuery struct {
-	PURL string `json:"purl"`
+	PURL      string `json:"purl,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Ecosystem string `json:"ecosystem,omitempty"`
 }
 
 // BatchRequest is the request body for /v1/querybatch.
@@ -198,6 +205,118 @@ type Event struct {
 	Limit        string `json:"limit,omitempty"`
 }
 
+// releaseParts returns the first n dot-separated parts of release when they
+// are all numbers: releaseParts("12.7", 1) is "12", releaseParts("3.19.1", 2)
+// is "3.19". It returns "" when the release is not numeric.
+func releaseParts(release string, n int) string {
+	parts := strings.Split(release, ".")
+	if len(parts) < n {
+		n = len(parts)
+	}
+	for _, p := range parts[:n] {
+		if !isAllDigits(p) {
+			return ""
+		}
+	}
+	return strings.Join(parts[:n], ".")
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ecosystemRoute says how a distribution PURL namespace is queried by
+// ecosystem, release and name: the OSV ecosystem is ecosystem plus the first
+// releaseParts numeric parts of the distro release ("Debian:" and 1 give
+// "Debian:12"). Zero releaseParts means the ecosystem has no release ("Red
+// Hat"); otherwise a PURL without a numeric release is queried as it is.
+type ecosystemRoute struct {
+	ecosystem    string
+	releaseParts int
+}
+
+// ecosystemRoutes is the one list of distribution PURLs queried by
+// ecosystem rather than by PURL, keyed "type/namespace" in lower case.
+// PURLToQuery routes by it and ByEcosystemPURLPrefixes reports it, so the
+// "not evaluated" check (advisory.EvaluablePrefixes) cannot drift from what
+// the client queries (#634). Syft and Trivy name the same distribution
+// differently, hence the aliases.
+var ecosystemRoutes = map[string]ecosystemRoute{
+	"deb/debian":      {"Debian:", 1},
+	"apk/alpine":      {"Alpine:v", 2},
+	"rpm/almalinux":   {"AlmaLinux:", 1},
+	"rpm/rocky-linux": {"Rocky Linux:", 1},
+	"rpm/rocky":       {"Rocky Linux:", 1},
+	"rpm/redhat":      {"Red Hat", 0},
+	"rpm/rhel":        {"Red Hat", 0},
+	"rpm/centos":      {"Red Hat", 0},
+}
+
+// ByEcosystemPURLPrefixes returns the lower-case PURL prefixes PURLToQuery
+// queries by ecosystem, release and name, such as "pkg:rpm/rocky/". The
+// order is stable.
+func ByEcosystemPURLPrefixes() []string {
+	out := make([]string, 0, len(ecosystemRoutes))
+	for key := range ecosystemRoutes {
+		out = append(out, "pkg:"+key+"/")
+	}
+	sort.Strings(out)
+	return out
+}
+
+// PURLToQuery converts a package URL into an OSV BatchQuery. Language
+// packages, and distributions whose PURL query works as it is, keep the PURL.
+// The distributions in ecosystemRoutes (Debian, Alpine, AlmaLinux, Rocky
+// Linux and Red Hat) are queried by ecosystem, release and name instead,
+// because osv.dev returns nothing (or every release) for their PURLs.
+//
+// Debian and Alpine records are keyed by source package, so a binary package
+// (libssl3) is queried under the source name from Syft's upstream qualifier
+// (openssl), with the source version when the qualifier carries one. Debian
+// and RPM versions include the epoch qualifier when present.
+func PURLToQuery(s string) BatchQuery {
+	s = strings.TrimSpace(s)
+	p, ok := purl.Parse(s)
+	if !ok {
+		return BatchQuery{Package: PackageQuery{PURL: s}}
+	}
+	route, ok := ecosystemRoutes[p.Type+"/"+strings.ToLower(p.Namespace)]
+	if !ok {
+		return BatchQuery{Package: PackageQuery{PURL: s}}
+	}
+	ecosystem := route.ecosystem
+	if route.releaseParts > 0 {
+		rel := releaseParts(purl.DistroRelease(p.Qualifiers["distro"]), route.releaseParts)
+		if rel == "" {
+			return BatchQuery{Package: PackageQuery{PURL: s}}
+		}
+		ecosystem += rel
+	}
+
+	name, version := p.Name, p.Version
+	switch p.Type {
+	case "deb", "apk":
+		if up, upVersion, _ := strings.Cut(strings.TrimSpace(p.Qualifiers["upstream"]), "@"); up != "" {
+			name = up
+			if upVersion != "" {
+				version = upVersion
+			}
+		}
+	}
+	if p.Type == "deb" || p.Type == "rpm" {
+		version = purl.WithEpoch(version, p.Qualifiers["epoch"])
+	}
+	return BatchQuery{Package: PackageQuery{Name: name, Ecosystem: ecosystem}, Version: version}
+}
+
 // QueryBatch sends a batch of PURLs to the OSV API and returns the results.
 // PURLs are sent in chunks of maxBatchSize to respect API limits.
 // Includes rate limiting and exponential backoff retry for transient errors.
@@ -219,9 +338,7 @@ func (c *Client) QueryBatch(ctx context.Context, purls []string) (*BatchResponse
 			continue
 		}
 		nonEmptyIndices = append(nonEmptyIndices, idx)
-		queries = append(queries, BatchQuery{
-			Package: PackageQuery{PURL: purl},
-		})
+		queries = append(queries, PURLToQuery(purl))
 	}
 
 	if len(queries) == 0 {

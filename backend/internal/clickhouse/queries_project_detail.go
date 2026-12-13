@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seebom-labs/bomhort/backend/internal/remediation"
 	"github.com/seebom-labs/bomhort/backend/pkg/dto"
 )
 
@@ -34,6 +35,7 @@ func (c *Client) QueryProjectDetail(ctx context.Context, name string) (*dto.Proj
 		Clusters:         []string{},
 		Namespaces:       []string{},
 		LicenseBreakdown: make(map[string]uint64),
+		NotEvaluated:     make(map[string]uint64),
 		Children:         []string{},
 	}
 
@@ -84,15 +86,37 @@ func (c *Client) QueryProjectDetail(ctx context.Context, name string) (*dto.Proj
 		return nil, fmt.Errorf("failed to count sub-projects of %q: %w", name, err)
 	}
 
-	// Distinct components.
-	if err := c.Conn.QueryRow(ctx, fmt.Sprintf(`
-		SELECT uniqExact(pkg_key)
-		FROM %s AS s
-		INNER JOIN (
-			SELECT p.sbom_id AS sbom_id, arrayJoin(%s) AS pkg_key
-			FROM %s AS p
-		) AS pk ON pk.sbom_id = s.sbom_id
-	`, projectSBOMs, packageKeyExpr, projectRows("*", "sbom_packages", "s.project_name = ?")), name).Scan(&d.PackageCount); err != nil {
+	// Distinct components, grouped by why no advisory source evaluates them
+	// (#634). Evaluated ones come back under the empty reason; the total is
+	// the sum. The prefixes placeholder comes before the name in the text.
+	evalRows, err := c.Conn.Query(ctx, fmt.Sprintf(`
+		SELECT %s AS reason, count()
+		FROM (
+			SELECT tupleElement(z, 1) AS pkg_key, any(tupleElement(z, 2)) AS purl
+			FROM (
+				SELECT arrayJoin(arrayZip(%s, p.package_purls)) AS z
+				FROM %s AS p
+			)
+			GROUP BY pkg_key
+		)
+		GROUP BY reason
+	`, notEvaluatedExpr("purl"), packageKeyExpr, projectRows("sbom_id, package_names, package_versions, package_purls", "sbom_packages", "s.project_name = ?")), c.evaluablePrefixes(), name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count packages of %q: %w", name, err)
+	}
+	defer evalRows.Close()
+	for evalRows.Next() {
+		var reason string
+		var n uint64
+		if err := evalRows.Scan(&reason, &n); err != nil {
+			return nil, fmt.Errorf("failed to scan package count of %q: %w", name, err)
+		}
+		d.PackageCount += n
+		if reason != "" {
+			d.NotEvaluated[reason] = n
+		}
+	}
+	if err := evalRows.Err(); err != nil {
 		return nil, fmt.Errorf("failed to count packages of %q: %w", name, err)
 	}
 
@@ -119,6 +143,27 @@ func (c *Client) QueryProjectDetail(ctx context.Context, name string) (*dto.Proj
 	d.ScopeBreakdown, err = scanSeverityScopes(sevRows, &d.VulnCount, &d.CriticalVulns, &d.HighVulns, &d.MediumVulns, &d.LowVulns)
 	if err != nil {
 		return nil, err
+	}
+	overdue, due7d, err := c.queryProjectRemediationCounts(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	d.OverdueCount = overdue
+	d.DueWithin7DCount = due7d
+
+	// Distinct KEV-listed (vuln_id, purl) findings in this project (#410).
+	if err := c.Conn.QueryRow(ctx, fmt.Sprintf(`
+		SELECT count()
+		FROM (
+			SELECT v.vuln_id, v.purl
+			FROM %s AS s
+			INNER JOIN %s AS v
+				ON v.sbom_id = s.sbom_id
+			WHERE `+kevPredicateFor("v")+`
+			GROUP BY v.vuln_id, v.purl
+		)
+	`, projectSBOMs, projectRows("sbom_id, vuln_id, purl, aliases", "vulnerabilities", "s.project_name = ?")), name).Scan(&d.KEVCount); err != nil {
+		return nil, fmt.Errorf("failed to count KEV findings of %q: %w", name, err)
 	}
 
 	// License categories, summed over SBOMs. This one is deliberately *not*
@@ -153,7 +198,7 @@ func (c *Client) QueryProjectDetail(ctx context.Context, name string) (*dto.Proj
 // first. Same row shape as every other SBOM listing so the UI reuses the
 // component.
 func (c *Client) QueryProjectSBOMs(ctx context.Context, name string, page, pageSize uint64) (*dto.PaginatedResponse[dto.SBOMListItem], error) {
-	return c.QuerySBOMs(ctx, page, pageSize, "", name, "", 0)
+	return c.QuerySBOMs(ctx, page, pageSize, "", name, "", "", "", "", "", 0)
 }
 
 // QueryProjectSBOMIDByVersion returns the most recently ingested SBOM ID for a specific
@@ -265,18 +310,39 @@ func (c *Client) QueryProjectBadgeStats(ctx context.Context, name, version strin
 // depScope ("" or a depgraph scope label) keeps only findings whose package
 // is pulled in that way in at least one of the project's SBOMs.
 func (c *Client) QueryProjectVulnerabilities(ctx context.Context, name string, depScope string) ([]dto.VulnerabilityListItem, error) {
+	return c.QueryProjectVulnerabilitiesWithOptions(ctx, name, depScope, VulnListOptions{})
+}
+
+func projectVulnerabilitiesQuery(name, depScope string, opts VulnListOptions) (string, []any) {
 	scopeAnd := ""
 	if pred := depthPredicate(depScope, "v.dependency_depth"); pred != "" {
 		scopeAnd = " AND " + pred
 	}
-	rows, err := c.Conn.Query(ctx, fmt.Sprintf(`
+	args := []any{name}
+	var outerPreds []string
+	if opts.MinCVSS != nil {
+		outerPreds = append(outerPreds, "f.cvss_score >= ?")
+		args = append(args, *opts.MinCVSS)
+	}
+	if opts.KEVOnly {
+		outerPreds = append(outerPreds, kevPredicateFor("f"))
+	}
+	minCVSSWhere := ""
+	if len(outerPreds) > 0 {
+		minCVSSWhere = " WHERE " + strings.Join(outerPreds, " AND ")
+	}
+	orderBy := "multiIf(f.severity = 'CRITICAL', 0, f.severity = 'HIGH', 1, f.severity = 'MEDIUM', 2, f.severity = 'LOW', 3, 4) ASC, if(" + kevPredicateFor("f") + ", 0, 1) ASC, f.affected_sboms DESC, f.vuln_id ASC"
+	if opts.Sort == "cvss_score" {
+		orderBy = "f.cvss_score DESC, " + orderBy
+	}
+	query := fmt.Sprintf(`
 		WITH scope AS (
 			SELECT sbom_id, has(quality_flags, 'no-dependency-graph') AS has_no_dep_graph
 			FROM %s AS s
 			WHERE s.project_name = ?
 		)
 		SELECT
-			f.vuln_id, f.severity, f.purl, f.summary, f.fixed_version,
+			f.vuln_id, f.severity, f.cvss_score, f.cvss_vector, f.cvss_version, f.purl, f.summary, f.fixed_version,
 			f.source_file, f.discovered_at, f.affected_sboms, f.dependency_depth, f.aliases,
 			f.cwe_ids,
 			f.advisory_source, f.advisory_status, f.component_location,
@@ -295,10 +361,13 @@ func (c *Client) QueryProjectVulnerabilities(ctx context.Context, name string, d
 			SELECT
 				v.vuln_id AS vuln_id, v.purl AS purl,
 				argMax(v.severity, multiIf(v.severity = 'CRITICAL', 4, v.severity = 'HIGH', 3, v.severity = 'MEDIUM', 2, v.severity = 'LOW', 1, 0)) AS severity,
+				max(v.cvss_score)                        AS cvss_score,
+				argMax(v.cvss_vector, (v.cvss_score, v.cvss_version, v.discovered_at)) AS cvss_vector,
+				argMax(v.cvss_version, (v.cvss_score, v.cvss_version, v.discovered_at)) AS cvss_version,
 				argMax(v.summary, v.discovered_at)       AS summary,
 				argMax(v.fixed_version, v.discovered_at) AS fixed_version,
 				argMax(v.source_file, v.discovered_at)   AS source_file,
-				max(v.discovered_at)                     AS discovered_at,
+				min(v.discovered_at)                     AS discovered_at,
 				uniqExact(v.sbom_id)                     AS affected_sboms,
 				min(v.dependency_depth)                  AS dependency_depth,
 				groupUniqArrayArray(v.aliases)           AS aliases,
@@ -337,11 +406,17 @@ func (c *Client) QueryProjectVulnerabilities(ctx context.Context, name string, d
 				ON st.vuln_id = m.match_id
 			WHERE st.product_purl = m.purl OR st.product_purl = '*'
 			GROUP BY m.vuln_id, m.purl
-		) AS vx ON vx.vuln_id = f.vuln_id AND vx.purl = f.purl
-		ORDER BY
-			multiIf(f.severity = 'CRITICAL', 0, f.severity = 'HIGH', 1, f.severity = 'MEDIUM', 2, f.severity = 'LOW', 3, 4) ASC,
-			f.affected_sboms DESC, f.vuln_id ASC
-	`, projectSBOMs, scopeAnd), name)
+		) AS vx ON vx.vuln_id = f.vuln_id AND vx.purl = f.purl%s
+		ORDER BY %s
+	`, projectSBOMs, scopeAnd, minCVSSWhere, orderBy)
+	return query, args
+}
+
+// QueryProjectVulnerabilitiesWithOptions is QueryProjectVulnerabilities with
+// optional CVSS filtering and ordering (#408).
+func (c *Client) QueryProjectVulnerabilitiesWithOptions(ctx context.Context, name string, depScope string, opts VulnListOptions) ([]dto.VulnerabilityListItem, error) {
+	query, args := projectVulnerabilitiesQuery(name, depScope, opts)
+	rows, err := c.Conn.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query vulnerabilities of project %q: %w", name, err)
 	}
@@ -356,7 +431,7 @@ func (c *Client) QueryProjectVulnerabilities(ctx context.Context, name string, d
 		var components string
 		var hasNoDepGraph uint8
 		if err := rows.Scan(
-			&item.VulnID, &item.Severity, &item.PURL, &item.Summary, &item.FixedVersion,
+			&item.VulnID, &item.Severity, &item.CVSSScore, &item.CVSSVector, &item.CVSSVersion, &item.PURL, &item.Summary, &item.FixedVersion,
 			&item.SourceFile, &discoveredAt, &item.AffectedSBOMs, &depth, &aliases,
 			&item.CWEIDs,
 			&item.AdvisorySource, &item.AdvisoryStatus, &components,
@@ -398,6 +473,10 @@ func (c *Client) QueryProjectVulnerabilities(ctx context.Context, name string, d
 	if err := c.enrichExploits(ctx, items); err != nil {
 		return nil, err
 	}
+	if err := c.enrichKEV(ctx, items); err != nil {
+		return nil, err
+	}
+	remediation.ApplyToList(remediation.GetPolicy(), items, time.Now().UTC())
 	if items == nil {
 		items = []dto.VulnerabilityListItem{}
 	}
@@ -406,21 +485,29 @@ func (c *Client) QueryProjectVulnerabilities(ctx context.Context, name string, d
 
 // QueryProjectPackages lists the distinct components across a project's
 // SBOMs with how many versions ship each and how many vulnerability ids are
-// known against it. search matches name or PURL. Sorted by exposure first
+// known against it. search matches name or PURL; notEvaluatedOnly keeps the
+// components no advisory source evaluates (#634). Sorted by exposure first
 // (most vulnerable, then most widespread), then name, so the top of page one
 // is what a maintainer should look at.
-func (c *Client) QueryProjectPackages(ctx context.Context, name string, page, pageSize uint64, search string) (*dto.PaginatedResponse[dto.ProjectPackageItem], error) {
+func (c *Client) QueryProjectPackages(ctx context.Context, name string, page, pageSize uint64, search string, notEvaluatedOnly bool) (*dto.PaginatedResponse[dto.ProjectPackageItem], error) {
 	if page == 0 {
 		page = 1
 	}
 	offset := (page - 1) * pageSize
 
-	searchWhere := ""
-	args := []interface{}{name}
+	var conds []string
+	var filterArgs []interface{}
 	if search != "" {
-		searchWhere = "WHERE pkg_name ILIKE ? OR purl ILIKE ?"
+		conds = append(conds, "(pkg_name ILIKE ? OR purl ILIKE ?)")
 		pattern := "%" + escapeLikePattern(search) + "%"
-		args = append(args, pattern, pattern)
+		filterArgs = append(filterArgs, pattern, pattern)
+	}
+	if notEvaluatedOnly {
+		conds = append(conds, "not_evaluated != ''")
+	}
+	searchWhere := ""
+	if len(conds) > 0 {
+		searchWhere = "WHERE " + strings.Join(conds, " AND ")
 	}
 
 	// The component identity is packageKeyExpr; name/version/purl come along
@@ -450,11 +537,15 @@ func (c *Client) QueryProjectPackages(ctx context.Context, name string, page, pa
 		)
 		GROUP BY pkg_key
 	`, packageKeyExpr, projectSBOMs)
+	// The reason is computed over the one representative PURL per key. Its
+	// placeholder comes before the components' in the text.
+	components = fmt.Sprintf(`SELECT *, %s AS not_evaluated FROM (%s)`, notEvaluatedExpr("purl"), components)
+	prefixes := c.evaluablePrefixes()
 
 	var total uint64
 	if err := c.Conn.QueryRow(ctx, fmt.Sprintf(`
 		SELECT count() FROM (%s) %s
-	`, components, searchWhere), args...).Scan(&total); err != nil {
+	`, components, searchWhere), append([]interface{}{prefixes, name}, filterArgs...)...).Scan(&total); err != nil {
 		return nil, fmt.Errorf("failed to count packages of project %q: %w", name, err)
 	}
 
@@ -464,7 +555,7 @@ func (c *Client) QueryProjectPackages(ctx context.Context, name string, page, pa
 	query := fmt.Sprintf(`
 		SELECT
 			c.pkg_name, c.pkg_version, c.purl, c.sbom_count,
-			ifNull(vc.vuln_count, 0) AS vuln_count
+			ifNull(vc.vuln_count, 0) AS vuln_count, c.not_evaluated
 		FROM (%s) AS c
 		LEFT JOIN (
 			SELECT v.purl AS purl, uniqExact(v.vuln_id) AS vuln_count
@@ -477,12 +568,9 @@ func (c *Client) QueryProjectPackages(ctx context.Context, name string, page, pa
 		LIMIT ? OFFSET ?
 	`, components, projectSBOMs, searchWhere)
 
-	// Argument order follows placeholder order: components(name),
+	// Argument order follows placeholder order: components(prefixes, name),
 	// vuln subquery(name), search(2), limit, offset.
-	qargs := []interface{}{name, name}
-	if search != "" {
-		qargs = append(qargs, args[1], args[2])
-	}
+	qargs := append([]interface{}{prefixes, name, name}, filterArgs...)
 	qargs = append(qargs, pageSize, offset)
 
 	rows, err := c.Conn.Query(ctx, query, qargs...)
@@ -494,7 +582,7 @@ func (c *Client) QueryProjectPackages(ctx context.Context, name string, page, pa
 	var items []dto.ProjectPackageItem
 	for rows.Next() {
 		var item dto.ProjectPackageItem
-		if err := rows.Scan(&item.Name, &item.Version, &item.PURL, &item.SBOMCount, &item.VulnCount); err != nil {
+		if err := rows.Scan(&item.Name, &item.Version, &item.PURL, &item.SBOMCount, &item.VulnCount, &item.NotEvaluated); err != nil {
 			return nil, fmt.Errorf("failed to scan project package row: %w", err)
 		}
 		items = append(items, item)

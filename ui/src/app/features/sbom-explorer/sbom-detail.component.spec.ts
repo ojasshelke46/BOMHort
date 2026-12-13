@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
-import { provideHttpClientTesting } from '@angular/common/http/testing';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { provideRouter } from '@angular/router';
 import { ActivatedRoute } from '@angular/router';
 import { SbomDetailComponent } from './sbom-detail.component';
@@ -40,10 +40,132 @@ describe('SbomDetailComponent', () => {
     expect(compiled.querySelector('.loading')?.textContent).toContain('Loading');
   });
 
+  // #634: a zero vulnerability count does not cover packages nothing checked.
+  const loadWith = (notEvaluated: Record<string, number> | undefined) => {
+    const fixture = TestBed.createComponent(SbomDetailComponent);
+    const http = TestBed.inject(HttpTestingController);
+    fixture.detectChanges();
+    http.expectOne('/api/v1/sboms/test-sbom-123/detail').flush({
+      sbom_id: 'test-sbom-123', source_file: 'pg.cdx.json', spdx_version: 'CycloneDX-1.6', document_name: 'postgres',
+      package_count: 3, vuln_count: 0, ingested_at: '2026-12-08T10:00:00Z',
+      critical_vulns: 0, high_vulns: 0, medium_vulns: 0, low_vulns: 0, not_evaluated: notEvaluated,
+    });
+    for (const r of http.match(() => true)) r.flush([]);
+    fixture.detectChanges();
+    return fixture.nativeElement as HTMLElement;
+  };
+
+  it('should count the packages no advisory source evaluates', () => {
+    const stat = loadWith({ generic_purl: 1, no_ecosystem: 1 }).querySelector('.stat.not-evaluated') as HTMLElement;
+    expect(stat.textContent?.trim()).toBe('2 not checked');
+    expect(stat.getAttribute('title')).toContain('1: generic PURL, no ecosystem');
+    expect(stat.getAttribute('title')).toContain('1: no advisory source for this PURL type');
+  });
+
+  it('should not show the not-checked count when every package is evaluated', () => {
+    expect(loadWith({}).querySelector('.stat.not-evaluated')).toBeNull();
+    TestBed.inject(HttpTestingController).verify();
+  });
+
   it('should default to vulns tab', () => {
     const fixture = TestBed.createComponent(SbomDetailComponent);
     const component = fixture.componentInstance;
     expect(component.activeTab).toBe('vulns');
+  });
+
+  function loadSoftware(): void {
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(req => req.url.endsWith('/sboms/test-sbom-123/detail')).flush({
+      sbom_id: 'test-sbom-123', source_file: 'test.json', document_name: 'test',
+      package_count: 0, vuln_count: 0,
+    });
+    for (const suffix of ['vulnerabilities', 'licenses', 'dependencies', 'vex']) {
+      http.expectOne(req => req.url.endsWith('/sboms/test-sbom-123/' + suffix)).flush([]);
+    }
+    http.expectOne(req => req.url.endsWith('/packages/archived')).flush([]);
+  }
+
+  function cryptoRequest(page = 1) {
+    return TestBed.inject(HttpTestingController).expectOne(req =>
+      req.url.endsWith('/sboms/test-sbom-123/crypto') && req.params.get('page') === String(page));
+  }
+
+  it('opens inspected documents on cryptography and keeps software tabs available', () => {
+    const fixture = TestBed.createComponent(SbomDetailComponent);
+    fixture.detectChanges();
+    loadSoftware();
+    cryptoRequest().flush({ inspected: true, total: 1, page: 1, page_size: 50, data: [
+      { ref: 'a', name: 'RSA', quantum_class: 'quantum_vulnerable', used_by_refs: [], properties: { assetType: 'algorithm' } },
+    ] });
+    fixture.detectChanges();
+    expect(fixture.componentInstance.activeTab).toBe('crypto');
+    expect(fixture.nativeElement.textContent).toContain('Crypto inspected: 1 assets');
+    expect(fixture.nativeElement.textContent).toContain('Declared cryptography');
+    const deps = Array.from(fixture.nativeElement.querySelectorAll('.tabs button') as NodeListOf<HTMLButtonElement>)
+      .find(button => button.textContent?.includes('Dependencies'))!;
+    deps.click();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.activeTab).toBe('deps');
+    expect(fixture.nativeElement.querySelector('.dep-table-header')).not.toBeNull();
+  });
+
+  it('distinguishes inspected empty and uninspected documents', () => {
+    for (const inspected of [true, false]) {
+      const fixture = TestBed.createComponent(SbomDetailComponent);
+      fixture.detectChanges();
+      loadSoftware();
+      cryptoRequest().flush({ inspected, total: 0, page: 1, page_size: 50, data: [] });
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab).toBe('vulns');
+      expect(fixture.nativeElement.querySelector('.tabs button.active')?.textContent).toContain('Vulnerabilities');
+      expect(fixture.nativeElement.querySelector('app-document-crypto')).toBeNull();
+      expect(fixture.nativeElement.textContent).toContain(inspected ? 'Cryptography (0)' : 'Vulnerabilities');
+      fixture.destroy();
+    }
+  });
+
+  it('does not replace a user-selected tab when crypto arrives late', () => {
+    const fixture = TestBed.createComponent(SbomDetailComponent);
+    fixture.detectChanges();
+    loadSoftware();
+    fixture.detectChanges();
+    fixture.componentInstance.selectTab('deps');
+    cryptoRequest().flush({ inspected: true, total: 0, page: 1, page_size: 50, data: [] });
+    expect(fixture.componentInstance.activeTab).toBe('deps');
+  });
+
+  it('retries failed crypto pages and cancels superseded requests', () => {
+    const fixture = TestBed.createComponent(SbomDetailComponent);
+    fixture.detectChanges();
+    loadSoftware();
+    cryptoRequest().flush({ inspected: true, total: 100, page: 1, page_size: 50, data: [] });
+    fixture.detectChanges();
+    fixture.componentInstance.loadCrypto(2);
+    cryptoRequest(2).flush('error', { status: 500, statusText: 'Error' });
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[role=alert]')?.textContent).toContain('Could not load');
+    fixture.nativeElement.querySelector('[role=alert] button').click();
+    const pending = cryptoRequest(2);
+    fixture.componentInstance.loadCrypto(1);
+    expect(pending.cancelled).toBe(true);
+    cryptoRequest().flush({ inspected: true, total: 100, page: 1, page_size: 50, data: [] });
+    fixture.componentInstance.loadCrypto(2);
+    cryptoRequest(2).flush({ inspected: true, total: 100, page: 2, page_size: 50, data: [] });
+    expect(fixture.componentInstance.crypto?.page).toBe(2);
+    expect(fixture.componentInstance.cryptoLoading).toBe(false);
+  });
+
+  it('retries an initial failure without hiding it as an uninspected document', () => {
+    const fixture = TestBed.createComponent(SbomDetailComponent);
+    fixture.detectChanges();
+    loadSoftware();
+    cryptoRequest().flush('error', { status: 500, statusText: 'Error' });
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Could not load');
+    fixture.nativeElement.querySelector('[role=alert] button').click();
+    cryptoRequest().flush({ inspected: true, total: 0, page: 1, page_size: 50, data: [] });
+    fixture.detectChanges();
+    expect(fixture.componentInstance.activeTab).toBe('vulns');
   });
 
   it('should detect copyleft licenses', () => {
@@ -146,4 +268,3 @@ describe('SbomDetailComponent', () => {
     expect(component.isAutomated({ author: 'Alice' } as any)).toBe(false);
   });
 });
-
