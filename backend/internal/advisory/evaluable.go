@@ -1,6 +1,10 @@
 package advisory
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/seebom-labs/bomhort/backend/internal/osv"
+)
 
 // Reasons a component is not evaluated by any advisory source (#634). A
 // component without a finding is either clean or was never checked; these
@@ -16,12 +20,14 @@ const (
 	NotEvaluatedNoEcosystem = "no_ecosystem"
 )
 
-// osvPURLPrefixes are the PURL prefixes osv.dev answers for. osv.dev returns
-// an empty result, not an error, for any other PURL, so this list is the
-// only way to tell "checked and clean" from "not checked". Each entry was
-// checked against api.osv.dev with a known vulnerable version. Distro types
-// are listed per namespace: osv.dev answers pkg:rpm/rocky-linux but returns
-// nothing for syft's pkg:rpm/rocky.
+// osvPURLPrefixes are the PURL prefixes osv.dev answers for when queried by
+// PURL as they are. osv.dev returns an empty result, not an error, for any
+// other PURL, so the list is the only way to tell "checked and clean" from
+// "not checked". Each entry was checked against api.osv.dev with a known
+// vulnerable version. Distributions the client queries by ecosystem and
+// release (Debian, Alpine, AlmaLinux, Rocky Linux, Red Hat and their aliases)
+// are not listed here: osv.ByEcosystemPURLPrefixes supplies them from the
+// client's own routing.
 var osvPURLPrefixes = []string{
 	"pkg:bitnami/",
 	"pkg:cargo/",
@@ -37,23 +43,21 @@ var osvPURLPrefixes = []string{
 	"pkg:pub/",
 	"pkg:pypi/",
 	"pkg:swift/",
-	"pkg:apk/alpine/",
 	"pkg:apk/chainguard/",
 	"pkg:apk/wolfi/",
-	"pkg:deb/debian/",
 	"pkg:deb/ubuntu/",
-	"pkg:rpm/almalinux/",
 	"pkg:rpm/mageia/",
 	"pkg:rpm/openeuler/",
-	"pkg:rpm/redhat/",
-	"pkg:rpm/rocky-linux/",
 	"pkg:rpm/suse/",
 }
 
 // EvaluablePrefixes returns the lower-case PURL prefixes some advisory source
-// answers for: osv.dev's, then those of the configured feeds.
+// answers for: osv.dev's, then those of the configured feeds. A prefix
+// matches the PURL's distro-less form too, so a PURL the client cannot route
+// by release (no numeric distro qualifier) still counts; shortcut: revisit
+// if that proves to hide unchecked components.
 func EvaluablePrefixes(sources []Source) []string {
-	out := append([]string(nil), osvPURLPrefixes...)
+	out := append(append([]string(nil), osvPURLPrefixes...), osv.ByEcosystemPURLPrefixes()...)
 	for _, s := range sources {
 		out = append(out, s.Prefixes...)
 	}

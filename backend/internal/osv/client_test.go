@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 )
 
@@ -315,6 +316,25 @@ func TestQueryBatch_AllEmptyPURLs(t *testing.T) {
 	for i, r := range resp.Results {
 		if len(r.Vulns) != 0 {
 			t.Errorf("expected 0 vulns at index %d, got %d", i, len(r.Vulns))
+		}
+	}
+}
+
+func TestByEcosystemPURLPrefixes(t *testing.T) {
+	got := ByEcosystemPURLPrefixes()
+	want := []string{
+		"pkg:apk/alpine/", "pkg:deb/debian/", "pkg:rpm/almalinux/", "pkg:rpm/centos/",
+		"pkg:rpm/redhat/", "pkg:rpm/rhel/", "pkg:rpm/rocky-linux/", "pkg:rpm/rocky/",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ByEcosystemPURLPrefixes() = %v, want %v", got, want)
+	}
+	// Each prefix is a real route: with a release, the client queries by
+	// ecosystem and not by PURL.
+	for _, pre := range got {
+		q := PURLToQuery(pre + "pkg@1.0?distro=1.2.3")
+		if q.Package.PURL != "" || q.Package.Ecosystem == "" {
+			t.Errorf("%s: PURLToQuery = %+v, want an ecosystem query", pre, q)
 		}
 	}
 }

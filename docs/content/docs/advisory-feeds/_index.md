@@ -198,7 +198,7 @@ components as **not evaluated** instead, with a reason:
 | Reason | Meaning | Example |
 |---|---|---|
 | `generic_purl` | A `pkg:generic` PURL names no ecosystem. | `pkg:generic/postgresql@16.16`, from Syft's binary classifier in `postgres:16-alpine` |
-| `no_ecosystem` | No OSV ecosystem and no configured feed covers the PURL's type or namespace. | `pkg:rpm/rocky/...` (osv.dev knows `rocky-linux`), `pkg:conan/...`, `pkg:github/...` |
+| `no_ecosystem` | No OSV ecosystem and no configured feed covers the PURL's type or namespace. | `pkg:rpm/fedora/...`, `pkg:conan/...`, `pkg:github/...` |
 | `no_purl` | The component has no PURL to look up. | |
 
 A component counts as evaluated when its PURL starts with a type osv.dev
@@ -207,6 +207,11 @@ answers for, or with a prefix of a configured feed (see
 boundary only, the same rule the feeds use. The status is computed from the
 stored PURLs when the API is asked, so it needs no re-scan and follows
 `ADVISORY_SOURCES` after a restart.
+
+The distribution namespaces the OSV client queries by ecosystem, including the
+aliases Syft and Trivy use (`rocky`, `rhel`, `centos`), count as evaluated. The
+list comes from the client's own routing (`osv.ByEcosystemPURLPrefixes`), so
+it cannot drift from what is queried.
 
 The project and SBOM endpoints return `not_evaluated` counts per reason, and
 `GET /api/v1/projects/{name}/packages` returns the reason per component and
